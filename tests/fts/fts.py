@@ -60,6 +60,12 @@ LISTDIR_REPLY = struct.Struct("<BBHIIIQI")  # cmd, status, path len, index, tota
 MOVE_REQ = struct.Struct("<BxHH")  # cmd, old path len, new path len; old, 1 pad byte, new
 
 DEFAULT_READ_CHUNK = 65536
+# Write Commands return once the host has queued them, not once the watch has
+# them, and the server answers a write only after the whole granted chunk has
+# arrived. Over an MTU-23 link that is about 400 B/s (9 kB in 22 s), so a reply
+# can be due long after the last send: its wait grows by the bytes just queued
+# at this rate, a quarter of the one measured.
+MIN_LINK_RATE = 100  # bytes per second
 STATUS_NAMES = {
     OK: "ok",
     ERROR: "error",
@@ -103,7 +109,8 @@ class Client:
 
     ``send`` writes one GATT Write Command (callers never exceed ``max_write``).
     Notifications are fed in with ``on_notify``; ``timeout`` bounds every wait
-    for server bytes.
+    for server bytes, plus, for a write's replies, the time the bytes queued
+    since the last reply take at MIN_LINK_RATE.
     """
 
     def __init__(
@@ -130,22 +137,23 @@ class Client:
         for start in range(0, len(data), self.max_write):
             await self._send(bytes(data[start : start + self.max_write]))
 
-    async def _take(self, size: int) -> bytes:
+    async def _take(self, size: int, queued: int = 0) -> bytes:
+        timeout = self.timeout + queued / MIN_LINK_RATE
         while len(self._rx) < size:
             self._rx_event.clear()
             try:
-                await asyncio.wait_for(self._rx_event.wait(), self.timeout)
+                await asyncio.wait_for(self._rx_event.wait(), timeout)
             except asyncio.TimeoutError:
                 raise TimeoutError(
                     f"watch sent {len(self._rx)} of {size} expected bytes "
-                    f"within {self.timeout:g} s"
+                    f"within {timeout:g} s"
                 ) from None
         data = bytes(self._rx[:size])
         del self._rx[:size]
         return data
 
-    async def _reply(self, header: struct.Struct, command: int) -> tuple:
-        fields = header.unpack(await self._take(header.size))
+    async def _reply(self, header: struct.Struct, command: int, queued: int = 0) -> tuple:
+        fields = header.unpack(await self._take(header.size, queued))
         if fields[0] != command:
             raise ProtocolError(f"expected reply 0x{command:02x}, got 0x{fields[0]:02x}")
         return fields
@@ -190,9 +198,11 @@ class Client:
         total = offset + len(data)
         stamp = now_ns() if mtime_ns is None else mtime_ns
         async with self._lock:
-            await self._write(WRITE_REQ.pack(WRITE, len(encoded), offset, stamp, total) + encoded)
+            request = WRITE_REQ.pack(WRITE, len(encoded), offset, stamp, total) + encoded
+            await self._write(request)
+            queued = len(request)
             while True:
-                _, status, position, stored, free = await self._reply(WRITE_REPLY, WRITE_PACING)
+                _, status, position, stored, free = await self._reply(WRITE_REPLY, WRITE_PACING, queued)
                 if status != OK:
                     raise FtsError("write", path, status)
                 if position == total and free == 0:
@@ -202,6 +212,7 @@ class Client:
                 size = min(free, total - position)
                 await self._write(WRITE_DATA_REQ.pack(WRITE_DATA, OK, position, size))
                 await self._write(data[position - offset : position - offset + size])
+                queued = WRITE_DATA_REQ.size + size
                 if progress:
                     progress(position + size - offset, len(data))
 
